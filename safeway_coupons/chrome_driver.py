@@ -1,11 +1,15 @@
 import contextlib
+import os
 import re
 import subprocess
 import sys
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
 import undetected_chromedriver as uc  # type: ignore
+
+from .errors import BrowserNavigationTimeout
 
 CHROMEDRIVER_PATH = (
     Path.home()
@@ -50,8 +54,41 @@ def chrome_driver(headless: bool = True) -> Iterator[uc.Chrome]:
     version_match = re.findall(r"(\d+)\.", chrome_version())
     version_main = int(version_match[0]) if version_match else 0
     driver = uc.Chrome(options=options, version_main=version_main)
-    yield driver
-    driver.quit()
+    try:
+        yield driver
+    except BaseException as error:
+        try:
+            driver.quit()
+        except Exception:
+            print("Browser cleanup also failed", file=sys.stderr, flush=True)
+            if isinstance(error, BrowserNavigationTimeout):
+                error.cleanup_failed = True
+        if (
+            isinstance(error, BrowserNavigationTimeout)
+            and not error.cleanup_failed
+        ):
+            # The driver signals Chrome but does not wait for profile release.
+            error.cleanup_failed = not _wait_for_browser_exit(
+                getattr(driver, "browser_pid", None)
+            )
+        raise
+    else:
+        driver.quit()
+
+
+def _wait_for_browser_exit(pid: object) -> bool:
+    if os.name != "posix" or not isinstance(pid, int) or pid <= 0:
+        return False
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+        time.sleep(0.1)
+    return False
 
 
 def chrome_version() -> str:

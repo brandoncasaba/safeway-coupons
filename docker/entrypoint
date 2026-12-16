@@ -1,10 +1,37 @@
 #!/bin/sh
 
-set -ex
+set -e
+
+if [ "${1:-}" = "--run-scheduled" ]; then
+    shift
+    SAFEWAY_RUN_ID=$(cat /proc/sys/kernel/random/uuid)
+    export SAFEWAY_RUN_ID
+    job_event() {
+        printf '%s run_id=%s event=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$SAFEWAY_RUN_ID" "$*"
+    }
+    timed_step() {
+        stage=$1
+        shift
+        started=$(date +%s)
+        job_event "${stage}_start"
+        rc=0
+        "$@" || rc=$?
+        job_event "${stage}_end exit=$rc elapsed_s=$(( $(date +%s) - started ))"
+        return "$rc"
+    }
+    run_started=$(date +%s)
+    job_event scheduled_run_start
+    result=0
+    timed_step packages_update apt update &&
+        timed_step packages_upgrade apt upgrade -y &&
+        timed_step coupon_command "$@" || result=$?
+    job_event "scheduled_run_end exit=$result elapsed_s=$(( $(date +%s) - run_started ))"
+    exit "$result"
+fi
 
 args=${EXTRA_ARGS-}
 if [ -n "${SAFEWAY_ACCOUNTS_FILE}" ]; then
-    echo "Using accounts file at ${SAFEWAY_ACCOUNTS_FILE} for configuration"
+    echo "Using accounts file for configuration"
     args="${args} --accounts-config \"${SAFEWAY_ACCOUNTS_FILE}\""
 else
     echo "Using environment variables for configuration"
@@ -18,7 +45,6 @@ else
     if [ -n "${SAFEWAY_ACCOUNT_MAIL_TO}" ]; then
         export MAILFROM="${SAFEWAY_ACCOUNT_MAIL_TO}"
     fi
-    env | grep -vie 'password' | grep -e '^SAFEWAY_' -e '^SMTPHOST='
 fi
 
 if [ -d "${DEBUG_DIR}" ]; then
@@ -27,9 +53,7 @@ fi
 
 mkdir -vp /etc/cron.d /var/spool/cron/crontabs
 (
-    echo "${CRON_SCHEDULE?} apt update && apt upgrade -y && safeway-coupons ${args} >/proc/1/fd/1 2>/proc/1/fd/2"
+    echo "${CRON_SCHEDULE?} /entrypoint --run-scheduled safeway-coupons ${args} >/proc/1/fd/1 2>/proc/1/fd/2"
 ) > /var/spool/cron/crontabs/root
-
-busybox crontab -l
 
 exec busybox crond -f

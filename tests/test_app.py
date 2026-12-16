@@ -9,6 +9,35 @@ import pytest_mock
 
 from safeway_coupons import app
 from safeway_coupons.app import main
+from safeway_coupons.errors import BrowserNavigationTimeout
+
+
+def test_continue_on_error_reports_only_sanitized_navigation_timeout(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(
+        sys, "argv", ["safeway-coupons", "--continue-on-error"]
+    )
+    monkeypatch.setenv("SAFEWAY_ACCOUNT_USERNAME", "fixture-user")
+    monkeypatch.setenv("SAFEWAY_ACCOUNT_PASSWORD", "fixture")
+    try:
+        raise RuntimeError("raw challenge details fixture")
+    except RuntimeError as cause:
+        timeout = BrowserNavigationTimeout(
+            cause,
+            "reload after cookie prompt",
+            "browser page-load timeout",
+            45,
+        )
+        timeout.__cause__ = cause
+    with mock.patch.object(app, "SafewayCoupons") as coupons:
+        coupons.return_value.clip_for_account.side_effect = timeout
+        with pytest.raises(SystemExit) as status:
+            main()
+    assert status.value.code == 1
+    stderr = capsys.readouterr().err
+    assert "reload after cookie prompt: browser page-load timeout" in stderr
+    assert "raw challenge details fixture" not in stderr
 
 
 def test_no_accounts(mocker: pytest_mock.MockerFixture) -> None:

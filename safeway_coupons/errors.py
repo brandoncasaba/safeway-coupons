@@ -23,6 +23,17 @@ class AuthenticationFailure(Error):
 
 
 @dataclass
+class BrowserNavigationTimeout(Error):
+    stage: str
+    kind: str
+    elapsed: float
+    cleanup_failed: bool = False
+
+    def __str__(self) -> str:
+        return f"{self.stage}: {self.kind} after {self.elapsed:.1f}s"
+
+
+@dataclass
 class HTTPError(Error):
     response: requests.Response
 

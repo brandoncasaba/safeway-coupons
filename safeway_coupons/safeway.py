@@ -5,6 +5,7 @@ from .accounts import Account
 from .client import SafewayClient
 from .email import email_clip_results, email_error
 from .errors import ClipError, Error, TooManyClipErrors
+from .job_log import job_event
 from .models import Offer, OfferStatus
 from .utils import yield_delay
 
@@ -37,17 +38,21 @@ class SafewayCoupons:
         self.interactive_sign_in = interactive_sign_in
 
     def clip_for_account(self, account: Account) -> None:
-        print(f"Clipping coupons for Safeway account {account.username}")
+        offered: Optional[int] = None
+        eligible: Optional[int] = None
+        clipped_offers: list[Offer] = []
+        clip_errors: list[ClipError] = []
+        job_event("coupon_account_start")
         try:
             swy = SafewayClient(
                 account, self.interactive_sign_in, self.debug_dir
             )
-            clipped_offers: list[Offer] = []
-            clip_errors: list[ClipError] = []
             offers = swy.get_offers()
+            offered = len(offers)
             unclipped_offers = [
                 o for o in offers if o.status == OfferStatus.Unclipped
             ]
+            eligible = len(unclipped_offers)
             rjust_size = len(str(len(unclipped_offers)))
             for i, offer in enumerate(
                 yield_delay(
@@ -109,3 +114,16 @@ class SafewayCoupons:
                 send_email=self.send_email and not self.dry_run,
             )
             raise
+        finally:
+            clipped = 0 if self.dry_run else len(clipped_offers)
+            job_event(
+                "coupon_summary",
+                offered=offered if offered is not None else "unknown",
+                eligible=eligible if eligible is not None else "unknown",
+                clipped=clipped,
+                remaining=(
+                    eligible - clipped if eligible is not None else "unknown"
+                ),
+                clip_errors=len(clip_errors),
+                dry_run=int(self.dry_run),
+            )

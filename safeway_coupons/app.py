@@ -6,7 +6,7 @@ from http.client import HTTPConnection
 from pathlib import Path
 
 from .config import Config
-from .errors import Error
+from .errors import BrowserNavigationTimeout, Error
 from .safeway import SafewayCoupons
 
 
@@ -157,14 +157,20 @@ def main() -> None:
         for account in accounts:
             try:
                 sc.clip_for_account(account)
-            except Error:
+            except Error as error:
                 if not args.continue_on_error:
                     raise
-                traceback.print_exc()
+                if isinstance(error, BrowserNavigationTimeout):
+                    print(f"Error: {error}", file=sys.stderr)
+                else:
+                    traceback.print_exc()
                 errors += 1
         if errors:
             print(f"Error clipping coupons for {errors} account(s)")
             sys.exit(1)
+    except BrowserNavigationTimeout as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
     except Exception as e:
         if args.debug_level:
             raise

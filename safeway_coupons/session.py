@@ -19,10 +19,12 @@ from selenium.common.exceptions import (
 from selenium.webdriver.remote.webdriver import By
 from selenium.webdriver.remote.webelement import WebElement
 from selenium.webdriver.support.wait import WebDriverWait
+from urllib3.exceptions import ReadTimeoutError
 
 from .accounts import Account
 from .chrome_driver import chrome_driver
-from .errors import AuthenticationFailure
+from .errors import AuthenticationFailure, BrowserNavigationTimeout
+from .job_log import job_event
 
 
 class ExceptionWithAttachments(Exception):
@@ -56,6 +58,10 @@ class BaseSession:
 
 class LoginSession(BaseSession):
     SIGN_IN_TIMEOUT = 90
+    # Let ChromeDriver return a page-load error before the Chromium command
+    # transport's 120s read deadline on the deployed Selenium version.
+    PAGE_LOAD_TIMEOUT = 45
+    INITIAL_SIGN_IN_PAGE = "initial sign-in page"
 
     def __init__(
         self,
@@ -68,7 +74,47 @@ class LoginSession(BaseSession):
         self.interactive_sign_in = interactive_sign_in
         self.debug_dir: Optional[Path] = debug_dir
         try:
-            self._login(account)
+            for attempt in (1, 2):
+                start = time.monotonic()
+                job_event("browser_attempt_start", attempt=attempt)
+                try:
+                    self._login(account)
+                except BrowserNavigationTimeout as error:
+                    job_event(
+                        "browser_attempt_end",
+                        attempt=attempt,
+                        status="timeout",
+                        stage=error.stage.replace(" ", "_"),
+                        kind=error.kind.replace(" ", "_"),
+                        cleanup_confirmed=int(not error.cleanup_failed),
+                        elapsed_s=f"{time.monotonic() - start:.3f}",
+                    )
+                    if (
+                        attempt != 1
+                        or error.stage != self.INITIAL_SIGN_IN_PAGE
+                        or error.cleanup_failed
+                    ):
+                        raise
+                    job_event("browser_retry", attempt=attempt, next_attempt=2)
+                except Exception as error:
+                    job_event(
+                        "browser_attempt_end",
+                        attempt=attempt,
+                        status="error",
+                        kind=type(error).__name__,
+                        elapsed_s=f"{time.monotonic() - start:.3f}",
+                    )
+                    raise
+                else:
+                    job_event(
+                        "browser_attempt_end",
+                        attempt=attempt,
+                        status="ok",
+                        elapsed_s=f"{time.monotonic() - start:.3f}",
+                    )
+                    break
+        except BrowserNavigationTimeout:
+            raise
         except ExceptionWithAttachments as e:
             raise AuthenticationFailure(
                 e, account, attachments=e.attachments
@@ -78,22 +124,45 @@ class LoginSession(BaseSession):
 
     @contextlib.contextmanager
     def _chrome_driver(self, headless: bool = True) -> Iterator[uc.Chrome]:
-        try:
-            with chrome_driver(headless=headless) as driver:
+        with chrome_driver(headless=headless) as driver:
+            try:
                 yield driver
-        except WebDriverException as e:
-            attachments: list[Path] = []
-            if self.debug_dir:
-                path = self.debug_dir / "screenshot.png"
-                with contextlib.suppress(WebDriverException, OSError):
-                    self.debug_dir.mkdir(parents=True, exist_ok=True)
-                    if driver.save_screenshot(str(path)):
-                        attachments.append(path)
-            raise ExceptionWithAttachments(
-                f"[{type(e).__name__}] {e}", attachments=attachments
-            ) from e
-        finally:
-            driver.quit()
+            except WebDriverException as e:
+                attachments: list[Path] = []
+                if self.debug_dir:
+                    path = self.debug_dir / "screenshot.png"
+                    with contextlib.suppress(
+                        WebDriverException, OSError, ReadTimeoutError
+                    ):
+                        self.debug_dir.mkdir(parents=True, exist_ok=True)
+                        if driver.save_screenshot(str(path)):
+                            attachments.append(path)
+                raise ExceptionWithAttachments(
+                    f"[{type(e).__name__}] {e}", attachments=attachments
+                ) from e
+
+    @staticmethod
+    def _navigate(driver: uc.Chrome, url: str, stage: str) -> None:
+        print(f"Browser navigation: {stage}", flush=True)
+        start = time.monotonic()
+        try:
+            driver.get(url)
+        except (TimeoutException, ReadTimeoutError) as exc:
+            kind = (
+                "browser page-load timeout"
+                if isinstance(exc, TimeoutException)
+                else "WebDriver transport read timeout"
+            )
+            error = BrowserNavigationTimeout(
+                exc, stage, kind, time.monotonic() - start
+            )
+            print(f"Browser navigation failed: {error}", flush=True)
+            raise error from exc
+        print(
+            f"Browser navigation completed: {stage} "
+            f"({time.monotonic() - start:.1f}s)",
+            flush=True,
+        )
 
     @staticmethod
     def _sign_in_success(driver: uc.Chrome) -> bool:
@@ -304,9 +373,9 @@ class LoginSession(BaseSession):
     def _login(self, account: Account) -> None:
         with self._chrome_driver() as driver:
             driver.implicitly_wait(0)
+            driver.set_page_load_timeout(self.PAGE_LOAD_TIMEOUT)
             url = "https://www.safeway.com/account/sign-in.html"
-            print("Connect to safeway.com/account/sign-in.html")
-            driver.get(url)
+            self._navigate(driver, url, self.INITIAL_SIGN_IN_PAGE)
             try:
                 button = self._wait_for_element(
                     driver,
@@ -317,12 +386,11 @@ class LoginSession(BaseSession):
                 if button:
                     print("Decline cookie prompt")
                     button.click()
-                    print(
-                        "Return to safeway.com after declining cookie prompt"
-                    )
-                    driver.get(url)
             except TimeoutException:
                 print("Skipping cookie prompt which is not present")
+            else:
+                if button:
+                    self._navigate(driver, url, "reload after cookie prompt")
             time.sleep(2)
 
             # Check if already signed in
