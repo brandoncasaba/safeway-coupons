@@ -62,6 +62,17 @@ class LoginSession(BaseSession):
     # transport's 120s read deadline on the deployed Selenium version.
     PAGE_LOAD_TIMEOUT = 45
     INITIAL_SIGN_IN_PAGE = "initial sign-in page"
+    _CONTACT_PANEL = (
+        "*[self::div or self::dialog or @role='dialog']"
+        "[.//*[not(*) and contains(normalize-space(.),"
+        " 'is your info still correct?')]]"
+        "[.//*[self::a or self::button or @role='button']"
+        "[normalize-space(.)='Update information']]"
+    )
+    CONTACT_CONFIRMATION_BUTTON = (
+        f"//{_CONTACT_PANEL}[not(.//{_CONTACT_PANEL})]"
+        "//button[normalize-space(.)='This is correct']"
+    )
 
     def __init__(
         self,
@@ -72,6 +83,7 @@ class LoginSession(BaseSession):
         self.access_token: Optional[str] = None
         self.store_id: Optional[str] = None
         self.interactive_sign_in = interactive_sign_in
+        self._contact_confirmation_clicked = False
         self.debug_dir: Optional[Path] = debug_dir
         try:
             for attempt in (1, 2):
@@ -225,6 +237,7 @@ class LoginSession(BaseSession):
             # A visible challenge takes precedence over existing cookies.
             if self._verification_required(browser):
                 return allow_verification
+            self._handle_contact_confirmation(browser)
             return self._session_ready(browser)
 
         try:
@@ -370,6 +383,75 @@ class LoginSession(BaseSession):
         else:
             raise Exception("Timeout waiting for OTP")
 
+    @classmethod
+    def _contact_confirmation_buttons(
+        cls, driver: uc.Chrome
+    ) -> list[WebElement]:
+        visible = []
+        for button in driver.find_elements(
+            By.XPATH, cls.CONTACT_CONFIRMATION_BUTTON
+        ):
+            with contextlib.suppress(StaleElementReferenceException):
+                if button.is_displayed() and button.text == "This is correct":
+                    visible.append(button)
+        return visible
+
+    def _handle_contact_confirmation(self, driver: uc.Chrome) -> bool:
+        buttons = self._contact_confirmation_buttons(driver)
+        if not buttons:
+            return False
+        job_event("contact_confirmation", status="present")
+        url = urllib.parse.urlsplit(driver.current_url)
+        if (url.scheme, url.netloc) != ("https", "www.safeway.com"):
+            raise RuntimeError(
+                "Unexpected origin for Safeway contact confirmation"
+            )
+        if self._verification_required(driver):
+            raise RuntimeError("Safeway verification requires manual action")
+
+        if len(buttons) != 1 or not buttons[0].is_enabled():
+            raise RuntimeError(
+                "Safeway contact confirmation is not uniquely actionable"
+            )
+        if getattr(self, "_contact_confirmation_clicked", False):
+            raise RuntimeError(
+                "Safeway contact confirmation reappeared after clicking"
+            )
+        self._contact_confirmation_clicked = True
+        # A click can succeed before the browser reports a navigation timeout.
+        with contextlib.suppress(TimeoutException):
+            buttons[0].click()
+        try:
+            WebDriverWait(driver, 8).until(
+                lambda browser: not self._contact_confirmation_buttons(
+                    browser
+                ),
+                message="Waiting for Safeway contact confirmation to close",
+            )
+        except TimeoutException as error:
+            raise RuntimeError(
+                "Safeway contact confirmation did not close"
+            ) from error
+        final_url = urllib.parse.urlsplit(driver.current_url)
+        if (final_url.scheme, final_url.netloc) != (
+            "https",
+            "www.safeway.com",
+        ):
+            raise RuntimeError(
+                "Contact confirmation left Safeway unexpectedly"
+            )
+        job_event("contact_confirmation", status="confirmed")
+        return True
+
+    def _submit_sign_in(self, driver: uc.Chrome, button: WebElement) -> None:
+        try:
+            button.click()
+        except TimeoutException:
+            if not self._handle_contact_confirmation(driver):
+                raise
+        else:
+            self._handle_contact_confirmation(driver)
+
     def _login(self, account: Account) -> None:
         with self._chrome_driver() as driver:
             driver.implicitly_wait(0)
@@ -410,9 +492,10 @@ class LoginSession(BaseSession):
                         ).send_keys(account.password)
                         time.sleep(0.5)
                         print("Click Sign In button")
-                        self._wait_for_element(
-                            driver, By.ID, "btnSignIn"
-                        ).click()
+                        self._submit_sign_in(
+                            driver,
+                            self._wait_for_element(driver, By.ID, "btnSignIn"),
+                        )
                     else:
                         time.sleep(0.5)
                         print("Click Sign in with password button")
@@ -429,11 +512,14 @@ class LoginSession(BaseSession):
                         ).send_keys(account.password)
                         time.sleep(0.5)
                         print("Click Sign In button")
-                        self._wait_for_element(
+                        self._submit_sign_in(
                             driver,
-                            By.XPATH,
-                            '//button[contains(text(), "Sign In")]',
-                        ).click()
+                            self._wait_for_element(
+                                driver,
+                                By.XPATH,
+                                '//button[contains(text(), "Sign In")]',
+                            ),
+                        )
                 self._wait_for_sign_in(driver)
 
                 # Check for verify device
@@ -481,6 +567,7 @@ class LoginSession(BaseSession):
                 print("Wait for signed-in session information")
                 self._wait_for_sign_in(driver, allow_verification=False)
 
+            self._handle_contact_confirmation(driver)
             print("Retrieve session information")
             session_cookie = self._parse_cookie_value(
                 driver.get_cookie("SWY_SHARED_SESSION")["value"]

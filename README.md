@@ -143,6 +143,11 @@ The following environment variable is independent of account source:
   `on`) to skip sending the results email when zero coupons are clipped.
   Equivalent to the `-z`/`--no-email-on-zero` command-line option.
 
+If Safeway shows **“Is your info still correct?”**, the script chooses
+**This is correct** once and checks that the prompt closes. No setting is
+required. Update outdated contact details directly in the website or app.
+This behavior does not change contact details or handle device verification.
+
 #### With config file
 
 Multiple Safeway accounts can be provided in an ini-style config file, with a
